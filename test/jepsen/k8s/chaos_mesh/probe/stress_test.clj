@@ -1,10 +1,11 @@
-(ns jepsen.k8s.chaos-mesh.stress-probe-test
+(ns jepsen.k8s.chaos-mesh.probe.stress-test
   (:require [clojure.test :refer [deftest is]]
             [jepsen.k8s.chaos-mesh.probe :as probe]
-            [jepsen.k8s.chaos-mesh.stress-probe :as stress-probe]
+            [jepsen.k8s.chaos-mesh.probe.stress :as stress-probe]
             [jepsen.k8s.core :as k8s]))
 
 (def ^:private parse-cgroup-output #'stress-probe/parse-cgroup-output)
+(def ^:private monotonic-time-ns #'stress-probe/monotonic-time-ns)
 
 (def cgroup-v2-output
   (str "[cgroup.version]\n"
@@ -48,12 +49,15 @@
                                      :total 0}}}}
          (parse-cgroup-output cgroup-v2-output))))
 
-(deftest stress-probe-logs-compact-values-and-counter-deltas-test
+(deftest stress-probe-normalizes-cpu-counters-by-elapsed-time-test
   (let [p       (stress-probe/probe)
+        times   (atom [1000000000 6000000000])
         outputs (atom
                  [cgroup-v2-output
                   (str "[cgroup.version]\n2\n"
-                       "[cpu.stat]\nusage_usec 2234\nthrottled_usec 80\n"
+                       "[cpu.stat]\n"
+                       "usage_usec 8001234\n"
+                       "throttled_usec 1250050\n"
                        "[cpu.pressure]\n"
                        "some avg10=2.50 avg60=1.00 avg300=0.20 total=199\n"
                        "full avg10=0.50 avg60=0.20 avg300=0.04 total=40\n"
@@ -73,21 +77,28 @@
                     (let [output (first @outputs)]
                       (swap! outputs rest)
                       output))]
-      (is (= {:cpu {:some-avg10 1.25
-                    :full-avg10 0.25}
-              :memory {:current-bytes 268435456
-                       :full-avg10 0.0}}
-             (-> (probe/sample! p test context)
-                 :containers first :cgroup)))
-      (is (= {:cpu {:some-avg10 2.5
-                    :full-avg10 0.5
-                    :usage-usec-delta 1000
-                    :throttled-usec-delta 30}
-              :memory {:current-bytes 300000000
-                       :full-avg10 0.1
-                       :oom-kill-delta 1}}
-             (-> (probe/sample! p test context)
-                 :containers first :cgroup))))))
+      (with-redefs-fn
+        {monotonic-time-ns
+         (fn []
+           (let [time (first @times)]
+             (swap! times rest)
+             time))}
+        (fn []
+          (is (= {:cpu {:some-avg10 1.25
+                        :full-avg10 0.25}
+                  :memory {:current-bytes 268435456
+                           :full-avg10 0.0}}
+                 (-> (probe/sample! p test context)
+                     :containers first :cgroup)))
+          (is (= {:cpu {:some-avg10 2.5
+                        :full-avg10 0.5
+                        :usage-cores 1.6
+                        :throttled-percent 25.0}
+                  :memory {:current-bytes 300000000
+                           :full-avg10 0.1
+                           :oom-kill-delta 1}}
+                 (-> (probe/sample! p test context)
+                     :containers first :cgroup))))))))
 
 (deftest parse-cgroup-v1-output-test
   (is (= {:version 1

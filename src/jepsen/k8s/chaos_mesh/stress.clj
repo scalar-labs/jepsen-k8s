@@ -5,7 +5,7 @@
             [jepsen.generator :as gen]
             [jepsen.k8s.chaos-mesh.experiment :as exp]
             [jepsen.k8s.chaos-mesh.probe :as probe]
-            [jepsen.k8s.chaos-mesh.stress-probe :as stress-probe]
+            [jepsen.k8s.chaos-mesh.probe.stress :as stress-probe]
             [jepsen.k8s.core :as k8s]
             [jepsen.nemesis :as n]
             [jepsen.nemesis.combined :as jn]))

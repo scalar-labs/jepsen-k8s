@@ -1,4 +1,4 @@
-(ns jepsen.k8s.chaos-mesh.stress-probe
+(ns jepsen.k8s.chaos-mesh.probe.stress
   "Observes StressChaos effects through container cgroup counters."
   (:require [clojure.string :as str]
             [jepsen.k8s.chaos-mesh.probe :as probe]
@@ -128,14 +128,29 @@
   (or (get-in cgroup [:cpu :stat :throttled_usec])
       (some-> (get-in cgroup [:cpu :stat :throttled_time]) (quot 1000))))
 
+(defn- monotonic-time-ns
+  []
+  (System/nanoTime))
+
+(defn- normalized
+  [delta elapsed-ns scale]
+  (when (and (number? delta)
+             (number? elapsed-ns)
+             (pos? elapsed-ns))
+    (let [elapsed-usec (/ elapsed-ns 1000.0)]
+      (/ (Math/round (* scale 100.0 (/ delta elapsed-usec)))
+         100.0))))
+
 (defn- compact-cgroup
-  [cgroup previous]
+  [cgroup previous elapsed-ns]
   (let [cpu-some       (get-in cgroup [:cpu :pressure :some :avg10])
         cpu-full       (get-in cgroup [:cpu :pressure :full :avg10])
         usage-delta    (counter-delta (cpu-usage-usec cgroup)
                                       (cpu-usage-usec previous))
         throttle-delta (counter-delta (cpu-throttled-usec cgroup)
                                       (cpu-throttled-usec previous))
+        usage-cores    (normalized usage-delta elapsed-ns 1.0)
+        throttle-pct   (normalized throttle-delta elapsed-ns 100.0)
         memory-current (get-in cgroup [:memory :current])
         memory-full    (get-in cgroup [:memory :pressure :full :avg10])
         oom-kill-delta (counter-delta
@@ -146,10 +161,10 @@
                           (assoc :some-avg10 cpu-some)
                           (some? cpu-full)
                           (assoc :full-avg10 cpu-full)
-                          (some? usage-delta)
-                          (assoc :usage-usec-delta usage-delta)
-                          (some? throttle-delta)
-                          (assoc :throttled-usec-delta throttle-delta))
+                          (some? usage-cores)
+                          (assoc :usage-cores usage-cores)
+                          (some? throttle-pct)
+                          (assoc :throttled-percent throttle-pct))
         memory          (cond-> {}
                           (some? memory-current)
                           (assoc :current-bytes memory-current)
@@ -171,21 +186,25 @@
 (defn- sample-container
   [test namespace pod-name pod-uid container state]
   (try
-    (let [key      [pod-name pod-uid container]
-          previous (get-in @state [:containers key])
-          cgroup   (-> (k8s/kubectl! test
-                                     :exec pod-name
-                                     :-n namespace
-                                     :-c container
-                                     :--request-timeout "5s"
-                                     :-- :sh :-c cgroup-script)
-                       parse-cgroup-output)]
-      (swap! state assoc-in [:containers key] cgroup)
+    (let [key           [pod-name pod-uid container]
+          previous      (get-in @state [:containers key])
+          cgroup        (-> (k8s/kubectl! test
+                                          :exec pod-name
+                                          :-n namespace
+                                          :-c container
+                                          :--request-timeout "5s"
+                                          :-- :sh :-c cgroup-script)
+                            parse-cgroup-output)
+          sampled-at-ns (monotonic-time-ns)
+          elapsed-ns    (when previous
+                          (- sampled-at-ns (:sampled-at-ns previous)))]
+      (swap! state assoc-in [:containers key]
+             {:cgroup cgroup :sampled-at-ns sampled-at-ns})
       {:pod pod-name
        :pod-uid pod-uid
        :container container
        :status :sampled
-       :cgroup (compact-cgroup cgroup previous)})
+       :cgroup (compact-cgroup cgroup (:cgroup previous) elapsed-ns)})
     (catch Exception e
       (error-sample {:pod pod-name
                      :pod-uid pod-uid

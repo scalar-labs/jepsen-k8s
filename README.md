@@ -105,11 +105,12 @@ Supplying both stressors applies both to the same selected pods. As with
 
 Set `:probe?` to `true` to log compact cgroup CPU and memory samples from each
 targeted container while StressChaos is active. Pressure values use the latest
-10-second average; CPU usage, throttling, and OOM kills are logged as changes
-since the previous sample. The probe is best-effort and does not change the
-Jepsen result. It runs every 5000 ms by default; set `:probe-interval-ms` to a
-positive integer to change the interval. The target image must provide `sh` and
-access to its cgroup files.
+10-second average. CPU usage is logged as average cores and throttling as a
+percentage, both normalized by the measured time since the previous sample.
+OOM kills are logged as changes since the previous sample. The probe is
+best-effort and does not change the Jepsen result. It runs every 5000 ms by
+default; set `:probe-interval-ms` to a positive integer to change the interval.
+The target image must provide `sh` and access to its cgroup files.
 
 ## Notes
 
