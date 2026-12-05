@@ -249,3 +249,29 @@
     (is (= #{:start-stress :stop-stress}
            (set (filter #{:start-stress :stop-stress}
                         (n/fs (:nemesis package))))))))
+
+(deftest partition-package-test
+  (let [package (cm/nemesis-package
+                 nil
+                 10
+                 [:partition]
+                 {:partition {:probe? true}})]
+    (is (some? (:generator package)))
+    (is (= #{:start-partition :stop-partition}
+           (set (filter #{:start-partition :stop-partition}
+                        (n/fs (:nemesis package)))))))
+  (testing "invalid probe options fail while the package is built"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"probe-port"
+                          (cm/nemesis-package
+                           nil
+                           10
+                           [:partition]
+                           {:partition {:probe? true :probe-port 0}})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"probe-sample-size"
+                          (cm/nemesis-package
+                           nil
+                           10
+                           [:partition]
+                           {:partition {:probe? true :probe-sample-size 0}})))))

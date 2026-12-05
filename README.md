@@ -71,18 +71,19 @@ the defaults, so overriding one key of a fault keeps the rest:
 (def nemesis
   (chaos-mesh/nemesis-package
     db interval faults
-    {:kill    {:targets [:all]}
-     :file-io {:volume-path "/var/lib/postgresql/data"
-               :file-path   "/var/lib/postgresql/data/pg_wal/**/*"
-               :pod-selector {:app "postgres"}}
-     :stress  {:pod-selector {:app "postgres"}
-               :container-names ["postgres"]
-               :targets [:one]
-               :probe? true
-               :cpu {:workers 2 :load 80}
-               :memory {:workers 1
-                        :size "256MB"
-                        :oom-score-adj 0}}}))
+    {:partition {:probe? true}
+     :kill      {:targets [:all]}
+     :file-io   {:volume-path "/var/lib/postgresql/data"
+                 :file-path   "/var/lib/postgresql/data/pg_wal/**/*"
+                 :pod-selector {:app "postgres"}}
+     :stress    {:pod-selector {:app "postgres"}
+                 :container-names ["postgres"]
+                 :targets [:one]
+                 :probe? true
+                 :cpu {:workers 2 :load 80}
+                 :memory {:workers 1
+                          :size "256MB"
+                          :oom-score-adj 0}}}))
 ```
 
 `:file-io` requires `:volume-path` and `:file-path`. Its optional keys are
@@ -111,6 +112,22 @@ OOM kills are logged as changes since the previous sample. The probe is
 best-effort and does not change the Jepsen result. It runs every 5000 ms by
 default; set `:probe-interval-ms` to a positive integer to change the interval.
 The target image must provide `sh` and access to its cgroup files.
+
+The `:partition` fault can also sample connectivity while the partition is
+active. Set `:probe?` to `true`; `:probe-port` defaults to 22 and can be set to
+any port. Every 5000 ms, the probe checks a rotating batch of pod-to-pod
+directions from inside the source pod and logs each connection by source and
+target. `:probe-sample-size` controls how many connections are checked per
+sample and defaults to 3; the ordered pairs rotate round-robin, so all of them
+are covered across samples. A successful connection and a refused connection
+both count as reachable, so the port does not need to be open; only a timeout is
+reported as blocked. Samples go to the console and `jepsen.log`, like the stress
+probe; set `:probe-interval-ms` to change the interval. The probe runs in each
+pod's first container and needs `bash` and `timeout`. Each sample costs at most
+`:probe-sample-size` `kubectl exec` calls. The probe is observational and does
+not compare its findings against the applied grudge: a sample taken before
+Chaos Mesh has reconciled may show reachable connections, which is not a probe
+failure.
 
 ## Notes
 

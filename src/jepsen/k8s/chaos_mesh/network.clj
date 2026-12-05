@@ -6,6 +6,8 @@
             [clojure.string :as str]
             [clojure.tools.logging :refer [warn]]
             [jepsen.k8s.chaos-mesh.experiment :as exp]
+            [jepsen.k8s.chaos-mesh.probe :as probe]
+            [jepsen.k8s.chaos-mesh.probe.partition :as partition-probe]
             [jepsen.k8s.core :as k8s]
             [jepsen.nemesis :as n]
             [jepsen.net :as net]
@@ -16,6 +18,9 @@
   "Label applied to every partition NetworkChaos so they can be torn down
   together, regardless of how many rules a grudge produced."
   :jepsen-partition)
+
+(def ^:private default-probe-interval-ms 5000)
+(def ^:private default-probe-port 22)
 
 (defn- pod-grudge
   "Computes a grudge over the given pods for a partition spec. Mirrors
@@ -122,37 +127,115 @@
         (throw e))))
   {:isolated grudge})
 
+(defn- validate-probe-config
+  [config]
+  (when (contains? config :probe?)
+    (when-not (instance? Boolean (:probe? config))
+      (throw (ex-info "probe? must be a boolean"
+                      {:probe? (:probe? config)}))))
+  (when (contains? config :probe-interval-ms)
+    (when-not (and (integer? (:probe-interval-ms config))
+                   (pos? (:probe-interval-ms config)))
+      (throw (ex-info "probe-interval-ms must be a positive integer"
+                      {:probe-interval-ms (:probe-interval-ms config)}))))
+  (when (contains? config :probe-port)
+    (when-not (and (integer? (:probe-port config))
+                   (<= 1 (:probe-port config) 65535))
+      (throw (ex-info "probe-port must be an integer from 1 through 65535"
+                      {:probe-port (:probe-port config)}))))
+  (when (contains? config :probe-sample-size)
+    (when-not (and (integer? (:probe-sample-size config))
+                   (pos? (:probe-sample-size config)))
+      (throw (ex-info "probe-sample-size must be a positive integer"
+                      {:probe-sample-size (:probe-sample-size config)}))))
+  config)
+
 (defn- partition-nemesis
   "Partition nemesis for Chaos Mesh. Computes the grudge over the live pods in
   the test namespace, so partitions target real Kubernetes pods rather than
   Jepsen's placeholder :nodes."
-  [opts]
-  (reify
-    n/Reflection
-    (fs [_this] [:start-partition :stop-partition])
+  [config dir]
+  (let [runner (when (:probe? config)
+                 (probe/runner
+                  (partition-probe/probe)
+                  {:interval-ms (get config
+                                     :probe-interval-ms
+                                     default-probe-interval-ms)}))]
+    (reify
+      n/Reflection
+      (fs [_this] [:start-partition :stop-partition])
 
-    n/Nemesis
-    (setup! [this test]
-      (stop-partition! test)
-      this)
+      n/Nemesis
+      (setup! [this test]
+        (when runner
+          (probe/stop! runner))
+        (stop-partition! test)
+        this)
 
-    (invoke! [_this test {:keys [f value] :as op}]
-      (let [result (case f
-                     :start-partition
-                     (let [pods   (k8s/pod-names test {})
-                           grudge (pod-grudge pods value)]
-                       (apply-partition! test grudge (:dir opts)))
-                     :stop-partition (stop-partition! test))]
-        (assoc op :value result)))
+      (invoke! [_this test {:keys [f value] :as op}]
+        (let [result (case f
+                       :start-partition
+                       (do
+                         (when runner
+                           (probe/stop! runner))
+                         (let [pods   (k8s/pod-names test {})
+                               grudge (pod-grudge pods value)
+                               result (apply-partition! test grudge dir)]
+                           (when runner
+                             (probe/start!
+                              runner
+                              test
+                              (assoc result
+                                     :fault-kind :partition
+                                     :namespace (k8s/namespace test)
+                                     :targets (vec pods)
+                                     :probe {:port (get config
+                                                        :probe-port
+                                                        default-probe-port)
+                                             :sample-size (get config
+                                                               :probe-sample-size
+                                                               partition-probe/default-sample-size)}
+                                     :nemesis-op-index (:index op))))
+                           result))
+                       :stop-partition
+                       (do
+                         (when runner
+                           (probe/stop! runner))
+                         (stop-partition! test)))]
+          (assoc op :value result)))
 
-    (teardown! [_this test]
-      (stop-partition! test))))
+      (teardown! [_this test]
+        (when runner
+          (probe/stop! runner))
+        (stop-partition! test)))))
 
 (defn partition-package
-  "Replaces partition-nemesis for Chaos Mesh."
+  "Replaces partition-nemesis for Chaos Mesh.
+
+  Options under :partition besides :targets:
+
+    :probe?             Log pod-to-pod TCP connectivity while the partition is
+                        active. Defaults to false.
+    :probe-port         TCP port to check. Defaults to 22. The port does not
+                        need to be open: a refused connection counts as
+                        reachable, while a timeout counts as blocked.
+    :probe-interval-ms  Milliseconds between samples. Defaults to 5000.
+    :probe-sample-size  Connections checked per sample. Defaults to 3. Pairs
+                        rotate round-robin, so all ordered pairs are covered
+                        across samples.
+
+  The probe runs in each pod's first container and needs bash and timeout.
+  Samples go to the console and jepsen.log. Each sampled connection is logged by
+  source and target pod. The probe is observational: it does not compare a
+  sample against the grudge, so connections may still be reachable before Chaos
+  Mesh has reconciled the partition."
   [opts]
-  (assoc (jn/partition-package opts)
-         :nemesis (partition-nemesis opts)))
+  (let [needed? (contains? (:faults opts) :partition)
+        config  (if needed?
+                  (validate-probe-config (or (:partition opts) {}))
+                  {})]
+    (assoc (jn/partition-package opts)
+           :nemesis (partition-nemesis config (:dir opts)))))
 
 (defn- pod-targets
   "Selects pods from the test namespace for the given node spec. Operates on the

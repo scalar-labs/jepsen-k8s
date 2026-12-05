@@ -3,7 +3,9 @@
             [clj-yaml.core :as yaml]
             [jepsen.k8s.chaos-mesh.experiment :as exp]
             [jepsen.k8s.chaos-mesh.network :as network]
-            [jepsen.k8s.core :as k8s]))
+            [jepsen.k8s.chaos-mesh.probe :as probe]
+            [jepsen.k8s.core :as k8s]
+            [jepsen.nemesis :as n]))
 
 (def ^:private pod-grudge #'network/pod-grudge)
 (def ^:private grudge->rules #'network/grudge->rules)
@@ -11,6 +13,8 @@
 (def ^:private partition-chaos-names #'network/partition-chaos-names)
 (def ^:private apply-partition! #'network/apply-partition!)
 (def ^:private pod-targets #'network/pod-targets)
+(def ^:private validate-probe-config #'network/validate-probe-config)
+(def ^:private partition-nemesis #'network/partition-nemesis)
 
 (def pods ["pg-0" "pg-1" "pg-2"])
 
@@ -105,3 +109,129 @@
                                        "/tmp")))
         ;; listed once for the pre-clear and once for the rollback
         (is (= 2 @list-calls))))))
+
+(deftest partition-probe-config-validation-test
+  (testing "probe options are validated before a run starts"
+    (is (= {:probe? true :probe-port 5432 :probe-sample-size 2}
+           (validate-probe-config {:probe? true
+                                   :probe-port 5432
+                                   :probe-sample-size 2})))
+    (is (= {:probe? true}
+           (validate-probe-config {:probe? true})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"probe\? must be a boolean"
+                          (validate-probe-config {:probe? :yes})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"probe-port"
+                          (validate-probe-config {:probe? true :probe-port 0})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"probe-interval-ms"
+                          (validate-probe-config {:probe-interval-ms 0})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"probe-sample-size"
+                          (validate-probe-config {:probe-sample-size 0})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"probe-sample-size"
+                          (validate-probe-config {:probe-sample-size 1.5})))))
+
+(deftest partition-probe-lifecycle-test
+  (let [calls (atom [])]
+    (with-redefs [probe/runner
+                  (fn [_probe opts]
+                    (swap! calls conj [:runner opts])
+                    ::runner)
+                  probe/start!
+                  (fn [_runner _test context]
+                    (swap! calls conj [:probe-start context]))
+                  probe/stop!
+                  (fn [_runner]
+                    (swap! calls conj :probe-stop))
+                  k8s/pod-names (fn [& _] ["pg-0" "pg-1"])
+                  k8s/kubectl-lines! (fn [& _] [])
+                  exp/stop! (fn [& _] (swap! calls conj :fault-stop))
+                  exp/apply! (fn [& _] (swap! calls conj :fault-apply))]
+      (let [nemesis (partition-nemesis {:probe? true
+                                        :probe-port 5432
+                                        :probe-interval-ms 250
+                                        :probe-sample-size 2}
+                                       "/tmp")
+            test    {:k8s {:namespace "database"}}]
+        (is (= [[:runner {:interval-ms 250}]] @calls))
+
+        (reset! calls [])
+        (let [op (n/invoke! nemesis test
+                            {:type :info
+                             :f :start-partition
+                             :value :one
+                             :index 7})]
+          (is (= [:probe-stop :fault-apply :fault-apply]
+                 (take 3 @calls)))
+          (is (= #{"pg-0" "pg-1"}
+                 (set (keys (:isolated (:value op))))))
+          (let [[event context] (last @calls)]
+            (is (= :probe-start event))
+            (is (= :partition (:fault-kind context)))
+            (is (= "database" (:namespace context)))
+            (is (= ["pg-0" "pg-1"] (:targets context)))
+            (is (= {:port 5432 :sample-size 2} (:probe context)))
+            (is (not (contains? context :rules)))
+            (is (= 7 (:nemesis-op-index context)))))
+
+        (reset! calls [])
+        (n/invoke! nemesis test {:type :info :f :stop-partition :value nil})
+        (is (= [:probe-stop] @calls))
+
+        (reset! calls [])
+        (n/setup! nemesis test)
+        (is (= [:probe-stop] @calls))
+
+        (reset! calls [])
+        (n/teardown! nemesis test)
+        (is (= [:probe-stop] @calls))))))
+
+(deftest partition-probe-default-interval-test
+  (let [opts (atom nil)]
+    (with-redefs [probe/runner
+                  (fn [_probe runner-opts]
+                    (reset! opts runner-opts)
+                    ::runner)]
+      (partition-nemesis {:probe? true :probe-port 5432} "/tmp")
+      (is (= {:interval-ms 5000} @opts)))))
+
+(deftest partition-probe-defaults-test
+  (let [context (atom nil)]
+    (with-redefs [probe/runner (fn [& _] ::runner)
+                  probe/stop! (fn [& _])
+                  probe/start! (fn [_runner _test ctx]
+                                 (reset! context ctx))
+                  k8s/pod-names (fn [& _] ["pg-0"])
+                  k8s/kubectl-lines! (fn [& _] [])]
+      (n/invoke! (partition-nemesis {:probe? true} "/tmp")
+                 {:k8s {:namespace "database"}}
+                 {:type :info :f :start-partition :value :one})
+      (is (= {:port 22 :sample-size 3} (:probe @context))))))
+
+(deftest disabled-partition-probe-does-not-create-runner-test
+  (with-redefs [probe/runner
+                (fn [& _]
+                  (throw (ex-info "runner should not be created" {})))]
+    (is (some? (partition-nemesis {} "/tmp")))))
+
+(deftest failed-partition-apply-does-not-start-probe-test
+  (let [starts (atom 0)]
+    (with-redefs [probe/runner (fn [& _] ::runner)
+                  probe/stop! (fn [& _])
+                  probe/start! (fn [& _] (swap! starts inc))
+                  k8s/pod-names (fn [& _] ["pg-0" "pg-1"])
+                  k8s/kubectl-lines! (fn [& _] [])
+                  exp/stop! (fn [& _])
+                  exp/apply! (fn [& _] (throw (ex-info "apply failed" {})))]
+      (let [nemesis (partition-nemesis {:probe? true :probe-port 5432} "/tmp")]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                              #"apply failed"
+                              (n/invoke! nemesis
+                                         {:k8s {:namespace "database"}}
+                                         {:type :info
+                                          :f :start-partition
+                                          :value :one})))
+        (is (zero? @starts))))))

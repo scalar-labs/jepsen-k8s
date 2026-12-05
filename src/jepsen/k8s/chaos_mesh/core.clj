@@ -242,7 +242,10 @@
   :volume-path and :file-path are required for a :file-io fault; see
   jepsen.k8s.chaos-mesh.file-io/file-io-package for the rest of its options.
   :stress requires :cpu, :memory, or both; see
-  jepsen.k8s.chaos-mesh.stress/stress-package for its options."
+  jepsen.k8s.chaos-mesh.stress/stress-package for its options.
+  :partition can log pod-to-pod connectivity while the fault is active with
+  :probe?, :probe-port, :probe-interval-ms, and :probe-sample-size; see
+  jepsen.k8s.chaos-mesh.network/partition-package."
   ([db interval faults]
    (nemesis-package db interval faults {}))
   ([db interval faults options]
