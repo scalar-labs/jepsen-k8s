@@ -44,10 +44,14 @@
 
 (defn- apply!
   [test fault target-spec dir]
-  (let [targets  (exp/select-targets (k8s/pod-names test {}) target-spec)
-        manifest (make-manifest test fault targets)]
+  (let [pods        (:items (k8s/pods test {:namespace (k8s/namespace test)}))
+        names       (mapv #(get-in % [:metadata :name]) pods)
+        targets     (exp/select-targets names target-spec)
+        target-info (pod-probe/target-metadata pods targets)
+        manifest    (make-manifest test fault targets)]
     (exp/apply! test manifest dir)
-    {fault targets}))
+    {:result      {fault targets}
+     :target-info target-info}))
 
 (defn- stop!
   [test]
@@ -89,23 +93,27 @@
         (let [result (case (:f op)
                        :start  (stop! test)
                        :resume (stop! test)
-                       :kill   (let [result (apply! test :kill (:value op) dir)]
+                       :kill   (let [{:keys [result target-info]}
+                                     (apply! test :kill (:value op) dir)]
                                  (when kill-runner
                                    (probe/start!
                                     kill-runner
                                     test
-                                    {:fault-kind :kill
-                                     :namespace (k8s/namespace test)
-                                     :targets (vec (:kill result))}))
+                                    {:fault-kind  :kill
+                                     :namespace   (k8s/namespace test)
+                                     :targets     (vec (:kill result))
+                                     :target-info target-info}))
                                  result)
-                       :pause  (let [result (apply! test :pause (:value op) dir)]
+                       :pause  (let [{:keys [result target-info]}
+                                     (apply! test :pause (:value op) dir)]
                                  (when pause-runner
                                    (probe/start!
                                     pause-runner
                                     test
-                                    {:fault-kind :pause
-                                     :namespace (k8s/namespace test)
-                                     :targets (vec (:pause result))}))
+                                    {:fault-kind  :pause
+                                     :namespace   (k8s/namespace test)
+                                     :targets     (vec (:pause result))
+                                     :target-info target-info}))
                                  result))]
           (assoc op :value result)))
 
@@ -124,16 +132,19 @@
     :targets            Specs to pick from, one per op. Each element is nil,
                         :one, :minority, :majority, :minority-third, :all, or a
                         nested collection of pod names. Defaults to [:one].
-    :probe?             Log pod status while the fault is active. Defaults to
-                        false.
+    :probe?             Log pod status after the fault is applied, continuing
+                        until teardown. Defaults to false.
     :probe-interval-ms  Milliseconds between samples. Defaults to 5000.
 
   Each fault's probe is independent: it starts when its fault is applied and
   samples until teardown, without needing an image or shell in the pods. Each
   sample lists the pods in the test namespace and reports one entry per target
-  with :name, :uid, :phase, :ready, and :restart-count. Targets absent from the
-  listing report :status :missing; a failed listing reports :status :error with
-  :error and :error-class. Samples go to the console and jepsen.log."
+  with :name, :uid, :phase, :ready, and :restart-count. When a controller
+  replaces a target pod under a new name, the probe follows the replacement and
+  adds :replaces with the original target name; pre-existing sibling pods are
+  ignored. Targets absent from the listing report :status :missing; a failed
+  listing reports :status :error with :error and :error-class. Samples go to
+  the console and jepsen.log."
   [opts]
   (let [kill-config (when (contains? (:faults opts) :kill)
                       (validate-probe-config (or (:kill opts) {})))

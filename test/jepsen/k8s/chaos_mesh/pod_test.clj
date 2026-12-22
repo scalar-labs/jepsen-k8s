@@ -41,7 +41,10 @@
 (deftest target-selection-test
   (let [applied (atom nil)
         nemesis (pod-nemesis nil nil "/tmp")]
-    (with-redefs [k8s/pod-names (fn [& _] ["pg-0" "pg-1" "pg-2"])
+    (with-redefs [k8s/pods    (fn [& _]
+                                {:items [{:metadata {:name "pg-0"}}
+                                         {:metadata {:name "pg-1"}}
+                                         {:metadata {:name "pg-2"}}]})
                   exp/apply!    (fn [_test manifest dir]
                                   (reset! applied
                                           {:manifest (yaml/parse-string manifest)
@@ -86,7 +89,9 @@
                   probe/stop!
                   (fn [_runner]
                     (swap! calls conj :probe-stop))
-                  k8s/pod-names (fn [& _] ["pg-0" "pg-1"])
+                  k8s/pods      (fn [& _]
+                                  {:items [{:metadata {:name "pg-0"}}
+                                           {:metadata {:name "pg-1"}}]})
                   exp/stop!     (fn [& _] (swap! calls conj :fault-stop))
                   exp/apply!    (fn [& _] (swap! calls conj :fault-apply))]
       (let [nemesis (pod-nemesis {:probe? true :probe-interval-ms 250}
@@ -102,9 +107,12 @@
           (n/invoke! nemesis test-env
                      {:type :info :f :kill :value ["pg-0"]})
           (is (= [:fault-apply
-                  [:probe-start {:fault-kind :kill
-                                 :namespace "database"
-                                 :targets ["pg-0"]}]]
+                  [:probe-start
+                   {:fault-kind  :kill
+                    :namespace   "database"
+                    :targets     ["pg-0"]
+                    :target-info {"pg-0" {:owner            nil
+                                          :owner-pod-names #{}}}}]]
                  @calls)))
 
         (testing "pause starts the pause probe after applying the fault"
@@ -112,9 +120,14 @@
           (n/invoke! nemesis test-env
                      {:type :info :f :pause :value :all})
           (is (= [:fault-apply
-                  [:probe-start {:fault-kind :pause
-                                 :namespace "database"
-                                 :targets ["pg-0" "pg-1"]}]]
+                  [:probe-start
+                   {:fault-kind  :pause
+                    :namespace   "database"
+                    :targets     ["pg-0" "pg-1"]
+                    :target-info {"pg-0" {:owner            nil
+                                          :owner-pod-names #{}}
+                                  "pg-1" {:owner            nil
+                                          :owner-pod-names #{}}}}]]
                  @calls)))
 
         (testing "re-applying a fault restarts its probe"
@@ -122,9 +135,14 @@
           (n/invoke! nemesis test-env
                      {:type :info :f :kill :value :all})
           (is (= [:fault-apply
-                  [:probe-start {:fault-kind :kill
-                                 :namespace "database"
-                                 :targets ["pg-0" "pg-1"]}]]
+                  [:probe-start
+                   {:fault-kind  :kill
+                    :namespace   "database"
+                    :targets     ["pg-0" "pg-1"]
+                    :target-info {"pg-0" {:owner            nil
+                                          :owner-pod-names #{}}
+                                  "pg-1" {:owner            nil
+                                          :owner-pod-names #{}}}}]]
                  @calls)))
 
         (testing "start and resume heal faults but leave probes running"
@@ -177,7 +195,8 @@
                   probe/stop!
                   (fn [_runner]
                     (swap! calls conj :probe-stop))
-                  k8s/pod-names (fn [& _] ["pg-0"])
+                  k8s/pods      (fn [& _]
+                                  {:items [{:metadata {:name "pg-0"}}]})
                   exp/stop!     (fn [& _])
                   exp/apply!    (fn [& _])]
       (let [nemesis (pod-nemesis {:probe? true} nil "/tmp")]
@@ -191,12 +210,44 @@
                    {:type :info :f :pause :value :all})
         (is (= [] @calls))))))
 
+(deftest probe-target-info-captured-before-apply-test
+  (let [calls      (atom [])
+        rs-owner   {:kind       "ReplicaSet"
+                    :name       "rs-1"
+                    :uid        "rs-uid"
+                    :controller true}
+        pods-state (atom {:items [{:metadata {:name            "pg-0"
+                                              :uid             "uid-0"
+                                              :ownerReferences [rs-owner]}}
+                                  {:metadata {:name            "pg-1"
+                                              :uid             "uid-1"
+                                              :ownerReferences [rs-owner]}}]})]
+    (with-redefs [probe/runner (fn [_ _] ::runner)
+                  probe/start! (fn [_ _ context] (swap! calls conj context))
+                  probe/stop!  (fn [_])
+                  k8s/pods     (fn [& _] @pods-state)
+                  exp/apply!   (fn [& _] (reset! pods-state {:items []}))
+                  exp/stop!    (fn [& _])]
+      (let [nemesis (pod-nemesis {:probe? true} nil "/tmp")]
+        (n/invoke! nemesis test-env
+                   {:type :info :f :kill :value :all})
+        (is (= {"pg-0" {:owner            {:kind "ReplicaSet"
+                                           :name "rs-1"
+                                           :uid  "rs-uid"}
+                        :owner-pod-names #{"pg-0" "pg-1"}}
+                "pg-1" {:owner            {:kind "ReplicaSet"
+                                           :name "rs-1"
+                                           :uid  "rs-uid"}
+                        :owner-pod-names #{"pg-0" "pg-1"}}}
+               (:target-info (last @calls))))))))
+
 (deftest failed-apply-does-not-start-probe-test
   (let [starts (atom 0)]
     (with-redefs [probe/runner (fn [& _] ::runner)
                   probe/stop! (fn [& _])
                   probe/start! (fn [& _] (swap! starts inc))
-                  k8s/pod-names (fn [& _] ["pg-0"])
+                  k8s/pods (fn [& _]
+                             {:items [{:metadata {:name "pg-0"}}]})
                   exp/stop! (fn [& _])
                   exp/apply! (fn [& _] (throw (ex-info "apply failed" {})))]
       (let [nemesis (pod-nemesis {:probe? true} {:probe? true} "/tmp")]

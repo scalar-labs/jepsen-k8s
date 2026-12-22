@@ -130,13 +130,16 @@ not compare its findings against the applied grudge: a sample taken before
 Chaos Mesh has reconciled may show reachable connections, which is not a probe
 failure.
 
-The `:kill` and `:pause` faults can also log pod status while the fault is
-active. Set `:probe?` to `true` under `:kill` or `:pause` to give that fault an
+The `:kill` and `:pause` faults can also log pod status after the fault is
+applied. Set `:probe?` to `true` under `:kill` or `:pause` to give that fault an
 independent probe; it starts when its fault is applied and keeps sampling until
 teardown. Every 5000 ms, by default — set `:probe-interval-ms` to a positive
 integer to change the interval — the probe lists the pods in the test namespace
 and logs one entry per target: its name, UID, phase, readiness, and container
-restart count. A target absent from the listing is reported as missing, and a
+restart count. When a controller replaces a target pod under a new name (for
+example, after killing a Deployment pod), the probe follows the replacement and
+adds `:replaces` with the original target name; pre-existing sibling pods are
+ignored. While no replacement exists, the target is reported as missing. A
 failed listing is reported as an error with its message. Samples go to the
 console and `jepsen.log`, like the other probes. The probe is observational and
 does not change the Jepsen result, and unlike the stress and partition probes
