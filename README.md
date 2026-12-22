@@ -72,7 +72,8 @@ the defaults, so overriding one key of a fault keeps the rest:
   (chaos-mesh/nemesis-package
     db interval faults
     {:partition {:probe? true}
-     :kill      {:targets [:all]}
+     :kill      {:targets [:all]
+                 :probe? true}
      :file-io   {:volume-path "/var/lib/postgresql/data"
                  :file-path   "/var/lib/postgresql/data/pg_wal/**/*"
                  :pod-selector {:app "postgres"}}
@@ -128,6 +129,19 @@ pod's first container and needs `bash` and `timeout`. Each sample costs at most
 not compare its findings against the applied grudge: a sample taken before
 Chaos Mesh has reconciled may show reachable connections, which is not a probe
 failure.
+
+The `:kill` and `:pause` faults can also log pod status while the fault is
+active. Set `:probe?` to `true` under `:kill` or `:pause` to give that fault an
+independent probe; it starts when its fault is applied and keeps sampling until
+teardown. Every 5000 ms, by default — set `:probe-interval-ms` to a positive
+integer to change the interval — the probe lists the pods in the test namespace
+and logs one entry per target: its name, UID, phase, readiness, and container
+restart count. A target absent from the listing is reported as missing, and a
+failed listing is reported as an error with its message. Samples go to the
+console and `jepsen.log`, like the other probes. The probe is observational and
+does not change the Jepsen result, and unlike the stress and partition probes
+it needs no image or shell in the pods because it only reads the Kubernetes
+API.
 
 ## Notes
 

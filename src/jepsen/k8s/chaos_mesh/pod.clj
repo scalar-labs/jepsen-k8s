@@ -3,11 +3,13 @@
   which translate to 'pod-failure' and 'pod-kill' actions in Chaos Mesh, respectively."
   (:require [clj-yaml.core :as yaml]
             [jepsen.k8s.chaos-mesh.experiment :as exp]
+            [jepsen.k8s.chaos-mesh.probe :as probe]
+            [jepsen.k8s.chaos-mesh.probe.pod :as pod-probe]
             [jepsen.k8s.core :as k8s]
             [jepsen.nemesis :as n]
             [jepsen.nemesis.combined :as jn]))
 
-(def ^:private ^:const MAX_KILLS 3)
+(def ^:private default-probe-interval-ms 5000)
 
 (defn- make-manifest
   [test fault targets]
@@ -27,10 +29,22 @@
       :metadata {:name action :namespace "chaos-mesh"}
       :spec spec})))
 
+(defn- validate-probe-config
+  [config]
+  (when (contains? config :probe?)
+    (when-not (instance? Boolean (:probe? config))
+      (throw (ex-info "probe? must be a boolean"
+                      {:probe? (:probe? config)}))))
+  (when (contains? config :probe-interval-ms)
+    (when-not (and (integer? (:probe-interval-ms config))
+                   (pos? (:probe-interval-ms config)))
+      (throw (ex-info "probe-interval-ms must be a positive integer"
+                      {:probe-interval-ms (:probe-interval-ms config)}))))
+  config)
+
 (defn- apply!
-  [test fault dir]
-  ;; TODO: choose targets from the specified pods
-  (let [targets (exp/choose-targets test MAX_KILLS)
+  [test fault target-spec dir]
+  (let [targets  (exp/select-targets (k8s/pod-names test {}) target-spec)
         manifest (make-manifest test fault targets)]
     (exp/apply! test manifest dir)
     {fault targets}))
@@ -43,31 +57,87 @@
 
 (defn- pod-nemesis
   "Based on the db-nemesis in jepsen.control,
-   but with Chaos Mesh operations instead of process control."
-  [opts]
-  (reify
-    n/Reflection
-    (fs [_] #{:start :kill :pause :resume})
+   but with Chaos Mesh operations instead of process control. Each of :kill and
+   :pause may own an independent pod-status probe."
+  [kill-config pause-config dir]
+  (let [kill-runner (when (:probe? kill-config)
+                      (probe/runner
+                       (pod-probe/probe)
+                       {:interval-ms (get kill-config
+                                          :probe-interval-ms
+                                          default-probe-interval-ms)}))
+        pause-runner (when (:probe? pause-config)
+                       (probe/runner
+                        (pod-probe/probe)
+                        {:interval-ms (get pause-config
+                                           :probe-interval-ms
+                                           default-probe-interval-ms)}))]
+    (reify
+      n/Reflection
+      (fs [_] #{:start :kill :pause :resume})
 
-    n/Nemesis
-    (setup! [this test]
-      (stop! test)
-      this)
+      n/Nemesis
+      (setup! [this test]
+        (when kill-runner
+          (probe/stop! kill-runner))
+        (when pause-runner
+          (probe/stop! pause-runner))
+        (stop! test)
+        this)
 
-    (invoke! [_ test op]
-      (let [dir (:dir opts)
-            result (case (:f op)
-                     :start  (stop! test)
-                     :kill   (apply! test :kill dir)
-                     :pause  (apply! test :pause dir)
-                     :resume (stop! test))]
-        (assoc op :value result)))
+      (invoke! [_ test op]
+        (let [result (case (:f op)
+                       :start  (stop! test)
+                       :resume (stop! test)
+                       :kill   (let [result (apply! test :kill (:value op) dir)]
+                                 (when kill-runner
+                                   (probe/start!
+                                    kill-runner
+                                    test
+                                    {:fault-kind :kill
+                                     :namespace (k8s/namespace test)
+                                     :targets (vec (:kill result))}))
+                                 result)
+                       :pause  (let [result (apply! test :pause (:value op) dir)]
+                                 (when pause-runner
+                                   (probe/start!
+                                    pause-runner
+                                    test
+                                    {:fault-kind :pause
+                                     :namespace (k8s/namespace test)
+                                     :targets (vec (:pause result))}))
+                                 result))]
+          (assoc op :value result)))
 
-    (teardown! [_ test]
-      (stop! test))))
+      (teardown! [_ test]
+        (when kill-runner
+          (probe/stop! kill-runner))
+        (when pause-runner
+          (probe/stop! pause-runner))
+        (stop! test)))))
 
 (defn pod-package
-  "Replace db-nemesis for Chaos Mesh."
+  "Replace db-nemesis for Chaos Mesh.
+
+  Options under :kill and :pause:
+
+    :targets            Specs to pick from, one per op. Each element is nil,
+                        :one, :minority, :majority, :minority-third, :all, or a
+                        nested collection of pod names. Defaults to [:one].
+    :probe?             Log pod status while the fault is active. Defaults to
+                        false.
+    :probe-interval-ms  Milliseconds between samples. Defaults to 5000.
+
+  Each fault's probe is independent: it starts when its fault is applied and
+  samples until teardown, without needing an image or shell in the pods. Each
+  sample lists the pods in the test namespace and reports one entry per target
+  with :name, :uid, :phase, :ready, and :restart-count. Targets absent from the
+  listing report :status :missing; a failed listing reports :status :error with
+  :error and :error-class. Samples go to the console and jepsen.log."
   [opts]
-  (assoc (jn/db-package opts)
-         :nemesis (pod-nemesis opts)))
+  (let [kill-config (when (contains? (:faults opts) :kill)
+                      (validate-probe-config (or (:kill opts) {})))
+        pause-config (when (contains? (:faults opts) :pause)
+                       (validate-probe-config (or (:pause opts) {})))]
+    (-> (jn/db-package opts)
+        (assoc :nemesis (pod-nemesis kill-config pause-config (:dir opts))))))

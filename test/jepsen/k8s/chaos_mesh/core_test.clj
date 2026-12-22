@@ -275,3 +275,50 @@
                            10
                            [:partition]
                            {:partition {:probe? true :probe-sample-size 0}})))))
+
+(deftest kill-pause-package-test
+  (let [package (cm/nemesis-package
+                 nil
+                 10
+                 [:kill :pause]
+                 {:kill  {:probe? true}
+                  :pause {:probe? true :probe-interval-ms 250}})]
+    (is (= #{:start :kill :pause :resume}
+           (set (filter #{:start :kill :pause :resume}
+                        (n/fs (:nemesis package)))))))
+  (testing "invalid kill probe options fail while the package is built"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"probe\? must be a boolean"
+                          (cm/nemesis-package
+                           nil
+                           10
+                           [:kill]
+                           {:kill {:probe? "true"}})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"probe-interval-ms must be a positive integer"
+                          (cm/nemesis-package
+                           nil
+                           10
+                           [:kill]
+                           {:kill {:probe-interval-ms 0}}))))
+  (testing "invalid pause probe options fail while the package is built"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"probe\? must be a boolean"
+                          (cm/nemesis-package
+                           nil
+                           10
+                           [:pause]
+                           {:pause {:probe? :yes}})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"probe-interval-ms must be a positive integer"
+                          (cm/nemesis-package
+                           nil
+                           10
+                           [:pause]
+                           {:pause {:probe-interval-ms -1}}))))
+  (testing "probe options for a fault that is not enabled are ignored"
+    (is (some? (cm/nemesis-package
+                nil
+                10
+                [:kill]
+                {:pause {:probe? "not-a-boolean"}})))))

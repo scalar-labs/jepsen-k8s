@@ -245,7 +245,9 @@
   jepsen.k8s.chaos-mesh.stress/stress-package for its options.
   :partition can log pod-to-pod connectivity while the fault is active with
   :probe?, :probe-port, :probe-interval-ms, and :probe-sample-size; see
-  jepsen.k8s.chaos-mesh.network/partition-package."
+  jepsen.k8s.chaos-mesh.network/partition-package.
+  :kill and :pause can log pod status while the fault is active with :probe?
+  and :probe-interval-ms; see jepsen.k8s.chaos-mesh.pod/pod-package."
   ([db interval faults]
    (nemesis-package db interval faults {}))
   ([db interval faults options]
