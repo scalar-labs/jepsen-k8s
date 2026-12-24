@@ -52,6 +52,26 @@
       (finally
         (probe/stop! runner)))))
 
+(deftest runner-passes-probe-context-test
+  (let [seen   (atom nil)
+        latch  (CountDownLatch. 1)
+        p      (reify probe/Probe
+                 (sample! [_ _test context]
+                   (reset! seen context)
+                   (.countDown latch)
+                   {:ok true}))
+        runner (probe/runner p {:interval-ms 5 :stop-timeout-ms 1000})]
+    (try
+      (probe/start! runner
+                    {}
+                    {:fault-kind :kill :targets ["pg-0"]}
+                    {:target-info [{:owner nil}]})
+      (is (.await latch 1 TimeUnit/SECONDS))
+      (is (= [{:owner nil}] (:target-info @seen)))
+      (is (= :kill (:fault-kind @seen)))
+      (finally
+        (probe/stop! runner)))))
+
 (deftest runner-validation-test
   (let [p (reify probe/Probe
             (sample! [_ _test _context] nil))]

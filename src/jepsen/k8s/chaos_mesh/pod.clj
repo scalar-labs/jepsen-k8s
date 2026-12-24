@@ -70,10 +70,10 @@
     (when runner
       (probe/start! runner
                     test
-                    {:fault-kind  fault
-                     :namespace   (k8s/namespace test)
-                     :targets     (vec (get result fault))
-                     :target-info target-info}))
+                    {:fault-kind fault
+                     :namespace  (k8s/namespace test)
+                     :targets    (vec (get result fault))}
+                    {:target-info target-info}))
     result))
 
 (defn- pod-nemesis

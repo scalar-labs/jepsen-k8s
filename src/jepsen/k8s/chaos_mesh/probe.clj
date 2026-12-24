@@ -69,13 +69,14 @@
   runner)
 
 (defn- sample-task
-  [runner run-id test context]
+  [runner run-id test context probe-context]
   (reify Runnable
     (run [_]
       (try
         (let [measurement (sample! (:probe runner)
                                    test
-                                   (assoc context :probe-run-id run-id))]
+                                   (assoc (merge context probe-context)
+                                          :probe-run-id run-id))]
           (when (active? runner run-id)
             (info "failure probe sample"
                   (assoc context
@@ -92,32 +93,36 @@
                          :error (.getMessage e)))))))))
 
 (defn start!
-  "Starts sampling, replacing any current run. Never throws after construction."
-  [runner test context]
-  (locking (:lock runner)
-    (stop! runner)
-    (let [run-id   (str (UUID/randomUUID))
-          executor (Executors/newSingleThreadScheduledExecutor
-                    (thread-factory run-id))
-          entry    {:run-id run-id :executor executor}]
-      (reset! (:state runner) entry)
-      (try
-        (let [task (.scheduleWithFixedDelay
-                    executor
-                    (sample-task runner run-id test context)
-                    0
-                    (:interval-ms runner)
-                    TimeUnit/MILLISECONDS)]
-          (swap! (:state runner)
-                 #(if (= run-id (:run-id %))
-                    (assoc % :task task)
-                    %)))
-        (catch Exception e
-          (reset! (:state runner) nil)
-          (.shutdownNow executor)
-          (warn "failure probe start failed (ignored)"
-                (assoc context :error (.getMessage e)))))))
-  runner)
+  "Starts sampling, replacing any current run. Never throws after construction.
+  context is logged with each sample; probe-context is merged into the context
+  passed to the probe but not logged."
+  ([runner test context]
+   (start! runner test context nil))
+  ([runner test context probe-context]
+   (locking (:lock runner)
+     (stop! runner)
+     (let [run-id   (str (UUID/randomUUID))
+           executor (Executors/newSingleThreadScheduledExecutor
+                     (thread-factory run-id))
+           entry    {:run-id run-id :executor executor}]
+       (reset! (:state runner) entry)
+       (try
+         (let [task (.scheduleWithFixedDelay
+                     executor
+                     (sample-task runner run-id test context probe-context)
+                     0
+                     (:interval-ms runner)
+                     TimeUnit/MILLISECONDS)]
+           (swap! (:state runner)
+                  #(if (= run-id (:run-id %))
+                     (assoc % :task task)
+                     %)))
+         (catch Exception e
+           (reset! (:state runner) nil)
+           (.shutdownNow executor)
+           (warn "failure probe start failed (ignored)"
+                 (assoc context :error (.getMessage e)))))))
+   runner))
 
 (defn validate-config
   "Validates the probe options shared by every nemesis package. Returns config."

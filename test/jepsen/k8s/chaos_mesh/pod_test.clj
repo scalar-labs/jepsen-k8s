@@ -58,8 +58,8 @@
                     (swap! calls conj [:runner opts])
                     (:interval-ms opts))
                   probe/start!
-                  (fn [_runner _test context]
-                    (swap! calls conj [:probe-start context]))
+                  (fn [_runner _test context probe-context]
+                    (swap! calls conj [:probe-start context probe-context]))
                   probe/stop!
                   (fn [runner]
                     (swap! calls conj [:probe-stop runner]))
@@ -82,10 +82,10 @@
                      {:type :info :f :kill :value ["pg-0"]})
           (is (= [:fault-apply
                   [:probe-start
-                   {:fault-kind  :kill
-                    :namespace   "database"
-                    :targets     ["pg-0"]
-                    :target-info [{:owner              nil
+                   {:fault-kind :kill
+                    :namespace  "database"
+                    :targets    ["pg-0"]}
+                   {:target-info [{:owner              nil
                                    :previous-pod-names #{"pg-0"}
                                    :targets            #{"pg-0"}}]}]]
                  @calls)))
@@ -96,10 +96,10 @@
                      {:type :info :f :pause :value :all})
           (is (= [:fault-apply
                   [:probe-start
-                   {:fault-kind  :pause
-                    :namespace   "database"
-                    :targets     ["pg-0" "pg-1"]
-                    :target-info [{:owner              nil
+                   {:fault-kind :pause
+                    :namespace  "database"
+                    :targets    ["pg-0" "pg-1"]}
+                   {:target-info [{:owner              nil
                                    :previous-pod-names #{"pg-0"}
                                    :targets            #{"pg-0"}}
                                   {:owner              nil
@@ -113,10 +113,10 @@
                      {:type :info :f :kill :value :all})
           (is (= [:fault-apply
                   [:probe-start
-                   {:fault-kind  :kill
-                    :namespace   "database"
-                    :targets     ["pg-0" "pg-1"]
-                    :target-info [{:owner              nil
+                   {:fault-kind :kill
+                    :namespace  "database"
+                    :targets    ["pg-0" "pg-1"]}
+                   {:target-info [{:owner              nil
                                    :previous-pod-names #{"pg-0"}
                                    :targets            #{"pg-0"}}
                                   {:owner              nil
@@ -171,7 +171,7 @@
                     (swap! calls conj :runner)
                     ::runner)
                   probe/start!
-                  (fn [_runner _test context]
+                  (fn [_runner _test context _probe-context]
                     (swap! calls conj [:probe-start (:fault-kind context)]))
                   probe/stop!
                   (fn [_runner]
@@ -204,7 +204,8 @@
                                               :uid             "uid-1"
                                               :ownerReferences [rs-owner]}}]})]
     (with-redefs [probe/runner (fn [_ _] ::runner)
-                  probe/start! (fn [_ _ context] (swap! calls conj context))
+                  probe/start! (fn [_ _ _context probe-context]
+                                 (swap! calls conj probe-context))
                   probe/stop!  (fn [_])
                   k8s/pods     (fn [& _] @pods-state)
                   exp/apply!   (fn [& _] (reset! pods-state {:items []}))
