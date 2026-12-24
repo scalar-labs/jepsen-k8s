@@ -1,11 +1,13 @@
 (ns jepsen.k8s.chaos-mesh.probe.pod
   "Observes pod status for the kill and pause nemesis.
 
-  Each sample reports one entry per target pod. When a target disappears, the
-  probe follows a replacement created by the same controller (matching the
-  original pod's owner reference) and marks it with :replaces. Pre-existing
-  sibling pods are ignored. Targets without a replacement are reported as
-  missing."
+  Each sample is stateless: it lists the pods in the namespace and reports the
+  current pods of the controller-owner groups captured before the fault, with
+  per-owner previous and current pod-name sets. Comparing the sets identifies
+  the pods the fault removed and the pods that replaced them; pre-existing
+  siblings under the same owner stay visible as context. A StatefulSet pod
+  recreated under the same name appears in both sets while its entry shows the
+  new UID."
   (:require [jepsen.k8s.chaos-mesh.probe :as probe]
             [jepsen.k8s.core :as k8s]))
 
@@ -23,39 +25,64 @@
   (when owner
     [(:kind owner) (:name owner) (:uid owner)]))
 
+(defn- pod-name
+  [pod]
+  (get-in pod [:metadata :name]))
+
+(defn- group-sort-key
+  "Deterministic group order: owned groups by owner, then unowned by name.
+  Uses a string key because sort orders vectors of differing length by
+  length, not element-wise."
+  [group]
+  (if-let [owner (:owner group)]
+    (str "0" (:kind owner) "/" (:name owner) "/" (:uid owner))
+    (str "1" (first (:targets group)))))
+
 (defn target-metadata
   "Captures controller ownership for the selected targets.
 
-  Must be called before a fault is applied. Returns a map of target pod name to
-  {:owner ... :owner-pod-names ...}, where :owner-pod-names is the set of pods
-  in pods that shared the target's owner before the fault. The probe uses it to
-  distinguish replacements from pre-existing siblings."
+  Must be called before a fault is applied. Returns a deterministic vector of
+  group descriptors:
+
+    {:owner ... :previous-pod-names ... :targets ...}
+
+  Selected owned targets are grouped by controller owner; :previous-pod-names
+  is the set of pods in pods sharing that owner before the fault, including
+  pre-existing siblings, and :targets are the selected names of the group.
+  Targets without a controller owner each get their own group with :owner
+  nil. Targets missing from the listing are not tracked."
   [pods targets]
-  (let [pods-by-name  (into {}
-                            (map (fn [pod]
-                                   [(get-in pod [:metadata :name]) pod]))
-                            pods)
+  (let [pods-by-name  (into {} (map (fn [pod] [(pod-name pod) pod]) pods))
         pods-by-owner (reduce (fn [acc pod]
                                 (if-let [owner (pod-owner pod)]
                                   (update acc
                                           (owner-key owner)
                                           (fnil conj #{})
-                                          (get-in pod [:metadata :name]))
+                                          (pod-name pod))
                                   acc))
                               {}
-                              pods)]
-    (into {}
-          (keep (fn [target]
-                  (when-let [pod (get pods-by-name target)]
-                    (let [owner (pod-owner pod)]
-                      [target
-                       {:owner owner
-                        :owner-pod-names (if owner
-                                           (get pods-by-owner
-                                                (owner-key owner)
-                                                #{})
-                                           #{})}]))))
-          targets)))
+                              pods)
+        target-owner  (fn [target]
+                        (some-> (get pods-by-name target) pod-owner))
+        owned-groups  (->> targets
+                           (filter (fn [target]
+                                     (target-owner target)))
+                           (group-by (fn [target]
+                                       (owner-key (target-owner target))))
+                           (map (fn [[owner-id group-targets]]
+                                  {:owner              (target-owner (first group-targets))
+                                   :previous-pod-names (get pods-by-owner owner-id)
+                                   :targets            (set group-targets)})))
+        unowned-groups (keep (fn [target]
+                               (when-let [pod (get pods-by-name target)]
+                                 (when-not (pod-owner pod)
+                                   {:owner            nil
+                                    :previous-pod-names #{target}
+                                    :targets          #{target}})))
+                             targets)]
+    (->> (concat owned-groups unowned-groups)
+         (sort-by group-sort-key)
+         vec)))
 
 (defn- ready?
   [pod]
@@ -72,43 +99,41 @@
                  (get container :restartCount 0))
                (get-in pod [:status :containerStatuses]))))
 
-(defn- pod-fields
-  [target current-name pod]
-  (cond-> {:name          current-name
-           :uid           (get-in pod [:metadata :uid])
-           :phase         (get-in pod [:status :phase])
-           :ready         (ready? pod)
-           :restart-count (restart-count pod)}
-    (not= target current-name)
-    (assoc :replaces target)))
+(defn- pod-entry
+  [pod]
+  {:name          (pod-name pod)
+   :uid           (get-in pod [:metadata :uid])
+   :phase         (get-in pod [:status :phase])
+   :ready         (ready? pod)
+   :restart-count (restart-count pod)})
 
-(defn- replacement-pod
-  [pods-by-name owner descriptor used]
-  (when owner
-    (let [owner-id     (owner-key owner)
-          pre-existing (or (:owner-pod-names descriptor) #{})]
-      (->> pods-by-name
-           vals
-           (filter (fn [pod]
-                     (let [pod-name (get-in pod [:metadata :name])]
-                       (and (= owner-id (owner-key (pod-owner pod)))
-                            (not (contains? pre-existing pod-name))
-                            (not (contains? used pod-name))))))
-           (sort-by (fn [pod]
-                      [(or (get-in pod [:metadata :creationTimestamp]) "")
-                       (get-in pod [:metadata :name])]))
-           first))))
+(defn- tracked-pods
+  "Current pods tracked for a group, in deterministic order."
+  [pods group]
+  (let [owner-id (when-let [owner (:owner group)]
+                   (owner-key owner))]
+    (->> pods
+         (filter (fn [pod]
+                   (if owner-id
+                     (= owner-id (owner-key (pod-owner pod)))
+                     (contains? (:targets group) (pod-name pod)))))
+         (sort-by (fn [pod]
+                    [(or (get-in pod [:metadata :creationTimestamp]) "")
+                     (pod-name pod)])))))
 
-(defn- reset-state!
-  [state probe-run-id targets target-info]
-  (let [targets (vec targets)]
-    (when (or (nil? @state)
-              (not= probe-run-id (:probe-run-id @state))
-              (not= (set targets) (set (keys (:mapping @state)))))
-      (reset! state
-              {:probe-run-id probe-run-id
-               :target-info (or target-info {})
-               :mapping (zipmap targets targets)}))))
+(defn- sample-measurement
+  [pods target-info]
+  (let [tracked (mapv (fn [group]
+                        [group (tracked-pods pods group)])
+                      target-info)]
+    {:pods            (mapv pod-entry
+                            (mapcat second tracked))
+     :owner-pod-names (mapv (fn [[group current]]
+                              {:owner              (:owner group)
+                               :previous-pod-names (:previous-pod-names group)
+                               :current-pod-names  (set (map pod-name current))
+                               :targets            (:targets group)})
+                            tracked)}))
 
 (defn- error-entry
   [target e]
@@ -117,59 +142,18 @@
    :error       (.getMessage e)
    :error-class (.getName (class e))})
 
-(defrecord PodProbe [state]
+(defrecord PodProbe []
   probe/Probe
-  (sample! [_ test {:keys [targets target-info probe-run-id] :as _context}]
+  (sample! [_ test {:keys [targets target-info]}]
     (let [namespace (k8s/namespace test)]
       (try
-        (let [pods         (:items (k8s/pods test {:namespace namespace}))
-              pods-by-name (into {}
-                                 (map (fn [pod]
-                                        [(get-in pod [:metadata :name]) pod]))
-                                 pods)]
-          (reset-state! state probe-run-id targets target-info)
-          (let [state-map @state
-                info      (:target-info state-map)
-                {:keys [mapping entries]}
-                (reduce (fn [{:keys [mapping used entries]} target]
-                          (let [current    (get mapping target)
-                                pod        (get pods-by-name current)
-                                descriptor (get info target)]
-                            (if pod
-                              {:mapping mapping
-                               :used    used
-                               :entries (conj entries
-                                              (pod-fields target current pod))}
-                              (if-let [replacement
-                                       (replacement-pod pods-by-name
-                                                        (:owner descriptor)
-                                                        descriptor
-                                                        used)]
-                                (let [new-name (get-in replacement
-                                                       [:metadata :name])]
-                                  {:mapping (assoc mapping target new-name)
-                                   :used    (conj used new-name)
-                                   :entries (conj entries
-                                                  (pod-fields target
-                                                              new-name
-                                                              replacement))})
-                                {:mapping mapping
-                                 :used    used
-                                 :entries (conj entries
-                                                (cond-> {:name   current
-                                                         :status :missing}
-                                                  (not= target current)
-                                                  (assoc :replaces target)))}))))
-                        {:mapping (:mapping state-map)
-                         :used    (set (vals (:mapping state-map)))
-                         :entries []}
-                        targets)]
-            (swap! state assoc :mapping mapping)
-            {:pods entries}))
+        (sample-measurement (:items (k8s/pods test {:namespace namespace}))
+                            target-info)
         (catch Exception e
-          {:pods (vec (map #(error-entry % e) targets))})))))
+          {:pods            (mapv #(error-entry % e) targets)
+           :owner-pod-names []})))))
 
 (defn probe
   "Returns a new pod probe."
   []
-  (->PodProbe (atom nil)))
+  (->PodProbe))

@@ -129,15 +129,7 @@
 
 (defn- validate-probe-config
   [config]
-  (when (contains? config :probe?)
-    (when-not (instance? Boolean (:probe? config))
-      (throw (ex-info "probe? must be a boolean"
-                      {:probe? (:probe? config)}))))
-  (when (contains? config :probe-interval-ms)
-    (when-not (and (integer? (:probe-interval-ms config))
-                   (pos? (:probe-interval-ms config)))
-      (throw (ex-info "probe-interval-ms must be a positive integer"
-                      {:probe-interval-ms (:probe-interval-ms config)}))))
+  (probe/validate-config config)
   (when (contains? config :probe-port)
     (when-not (and (integer? (:probe-port config))
                    (<= 1 (:probe-port config) 65535))

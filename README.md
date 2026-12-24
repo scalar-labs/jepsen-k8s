@@ -135,16 +135,17 @@ applied. Set `:probe?` to `true` under `:kill` or `:pause` to give that fault an
 independent probe; it starts when its fault is applied and keeps sampling until
 teardown. Every 5000 ms, by default — set `:probe-interval-ms` to a positive
 integer to change the interval — the probe lists the pods in the test namespace
-and logs one entry per target: its name, UID, phase, readiness, and container
-restart count. When a controller replaces a target pod under a new name (for
-example, after killing a Deployment pod), the probe follows the replacement and
-adds `:replaces` with the original target name; pre-existing sibling pods are
-ignored. While no replacement exists, the target is reported as missing. A
-failed listing is reported as an error with its message. Samples go to the
-console and `jepsen.log`, like the other probes. The probe is observational and
-does not change the Jepsen result, and unlike the stress and partition probes
-it needs no image or shell in the pods because it only reads the Kubernetes
-API.
+and reports the current pods of each controller-owner group captured before the
+fault, with a name, UID, phase, readiness, and container restart count per pod,
+plus the previous and current pod-name sets of each group. Comparing the two
+sets identifies the pods the fault removed and the pods that replaced them;
+pre-existing sibling pods under the same owner stay visible as context, and a
+StatefulSet pod recreated under the same name appears in both sets while its
+entry shows its new UID. A failed listing is reported as an error per target
+with its message. Samples go to the console and `jepsen.log`, like the other
+probes. The probe is observational and does not change the Jepsen result, and
+unlike the stress and partition probes it needs no image or shell in the pods
+because it only reads the Kubernetes API.
 
 ## Notes
 

@@ -66,3 +66,28 @@
       (is (thrown-with-msg? clojure.lang.ExceptionInfo
                             #"stop-timeout-ms"
                             (probe/runner p {:stop-timeout-ms 0}))))))
+
+(deftest validate-config-test
+  (testing "absent options are left alone"
+    (is (= {} (probe/validate-config {}))))
+  (testing "valid probe options pass through"
+    (is (= {:probe? true :probe-interval-ms 250}
+           (probe/validate-config {:probe? true
+                                   :probe-interval-ms 250}))))
+  (testing "probe? must be a boolean"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"probe\? must be a boolean"
+                          (probe/validate-config {:probe? "true"})))
+    (is (= {:probe? :yes}
+           (ex-data (try (probe/validate-config {:probe? :yes})
+                         (catch clojure.lang.ExceptionInfo e e))))))
+  (testing "probe-interval-ms must be a positive integer"
+    (doseq [interval [0 -5 1.5 "250"]]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                            #"probe-interval-ms must be a positive integer"
+                            (probe/validate-config
+                             {:probe-interval-ms interval}))))
+    (is (= {:probe-interval-ms 0}
+           (ex-data (try (probe/validate-config
+                          {:probe-interval-ms 0})
+                         (catch clojure.lang.ExceptionInfo e e)))))))

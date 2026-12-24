@@ -7,36 +7,10 @@
             [jepsen.k8s.core :as k8s]
             [jepsen.nemesis :as n]))
 
-(def ^:private validate-probe-config #'pod/validate-probe-config)
 (def ^:private pod-nemesis #'pod/pod-nemesis)
 
 (def test-env
   {:k8s {:namespace "database"}})
-
-(deftest probe-config-validation-test
-  (testing "absent options are left alone"
-    (is (= {} (validate-probe-config {}))))
-  (testing "valid probe options pass through"
-    (is (= {:probe? true :probe-interval-ms 250}
-           (validate-probe-config {:probe? true
-                                   :probe-interval-ms 250}))))
-  (testing "probe? must be a boolean"
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo
-                          #"probe\? must be a boolean"
-                          (validate-probe-config {:probe? "true"})))
-    (is (= {:probe? :yes}
-           (ex-data (try (validate-probe-config {:probe? :yes})
-                         (catch clojure.lang.ExceptionInfo e e))))))
-  (testing "probe-interval-ms must be a positive integer"
-    (doseq [interval [0 -5 1.5 "250"]]
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo
-                            #"probe-interval-ms must be a positive integer"
-                            (validate-probe-config
-                             {:probe-interval-ms interval}))))
-    (is (= {:probe-interval-ms 0}
-           (ex-data (try (validate-probe-config
-                          {:probe-interval-ms 0})
-                         (catch clojure.lang.ExceptionInfo e e)))))))
 
 (deftest target-selection-test
   (let [applied (atom nil)
@@ -82,13 +56,13 @@
     (with-redefs [probe/runner
                   (fn [_probe opts]
                     (swap! calls conj [:runner opts])
-                    ::runner)
+                    (:interval-ms opts))
                   probe/start!
                   (fn [_runner _test context]
                     (swap! calls conj [:probe-start context]))
                   probe/stop!
-                  (fn [_runner]
-                    (swap! calls conj :probe-stop))
+                  (fn [runner]
+                    (swap! calls conj [:probe-stop runner]))
                   k8s/pods      (fn [& _]
                                   {:items [{:metadata {:name "pg-0"}}
                                            {:metadata {:name "pg-1"}}]})
@@ -111,8 +85,9 @@
                    {:fault-kind  :kill
                     :namespace   "database"
                     :targets     ["pg-0"]
-                    :target-info {"pg-0" {:owner            nil
-                                          :owner-pod-names #{}}}}]]
+                    :target-info [{:owner              nil
+                                   :previous-pod-names #{"pg-0"}
+                                   :targets            #{"pg-0"}}]}]]
                  @calls)))
 
         (testing "pause starts the pause probe after applying the fault"
@@ -124,10 +99,12 @@
                    {:fault-kind  :pause
                     :namespace   "database"
                     :targets     ["pg-0" "pg-1"]
-                    :target-info {"pg-0" {:owner            nil
-                                          :owner-pod-names #{}}
-                                  "pg-1" {:owner            nil
-                                          :owner-pod-names #{}}}}]]
+                    :target-info [{:owner              nil
+                                   :previous-pod-names #{"pg-0"}
+                                   :targets            #{"pg-0"}}
+                                  {:owner              nil
+                                   :previous-pod-names #{"pg-1"}
+                                   :targets            #{"pg-1"}}]}]]
                  @calls)))
 
         (testing "re-applying a fault restarts its probe"
@@ -139,10 +116,12 @@
                    {:fault-kind  :kill
                     :namespace   "database"
                     :targets     ["pg-0" "pg-1"]
-                    :target-info {"pg-0" {:owner            nil
-                                          :owner-pod-names #{}}
-                                  "pg-1" {:owner            nil
-                                          :owner-pod-names #{}}}}]]
+                    :target-info [{:owner              nil
+                                   :previous-pod-names #{"pg-0"}
+                                   :targets            #{"pg-0"}}
+                                  {:owner              nil
+                                   :previous-pod-names #{"pg-1"}
+                                   :targets            #{"pg-1"}}]}]]
                  @calls)))
 
         (testing "start and resume heal faults but leave probes running"
@@ -156,14 +135,16 @@
                      {:type :info :f :resume :value :all})
           (is (= [:fault-stop :fault-stop] @calls)))
 
-        (testing "setup and teardown stop both probes"
+        (testing "setup and teardown stop both probes, kill first"
           (reset! calls [])
           (n/setup! nemesis test-env)
-          (is (= [:probe-stop :probe-stop :fault-stop :fault-stop] @calls))
+          (is (= [[:probe-stop 250] [:probe-stop 5000]
+                  :fault-stop :fault-stop] @calls))
 
           (reset! calls [])
           (n/teardown! nemesis test-env)
-          (is (= [:probe-stop :probe-stop :fault-stop :fault-stop] @calls)))))))
+          (is (= [[:probe-stop 250] [:probe-stop 5000]
+                  :fault-stop :fault-stop] @calls)))))))
 
 (deftest probe-default-interval-test
   (let [opts (atom [])]
@@ -231,14 +212,11 @@
       (let [nemesis (pod-nemesis {:probe? true} nil "/tmp")]
         (n/invoke! nemesis test-env
                    {:type :info :f :kill :value :all})
-        (is (= {"pg-0" {:owner            {:kind "ReplicaSet"
-                                           :name "rs-1"
-                                           :uid  "rs-uid"}
-                        :owner-pod-names #{"pg-0" "pg-1"}}
-                "pg-1" {:owner            {:kind "ReplicaSet"
-                                           :name "rs-1"
-                                           :uid  "rs-uid"}
-                        :owner-pod-names #{"pg-0" "pg-1"}}}
+        (is (= [{:owner              {:kind "ReplicaSet"
+                                      :name "rs-1"
+                                      :uid  "rs-uid"}
+                 :previous-pod-names #{"pg-0" "pg-1"}
+                 :targets            #{"pg-0" "pg-1"}}]
                (:target-info (last @calls))))))))
 
 (deftest failed-apply-does-not-start-probe-test

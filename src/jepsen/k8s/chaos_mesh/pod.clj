@@ -29,19 +29,6 @@
       :metadata {:name action :namespace "chaos-mesh"}
       :spec spec})))
 
-(defn- validate-probe-config
-  [config]
-  (when (contains? config :probe?)
-    (when-not (instance? Boolean (:probe? config))
-      (throw (ex-info "probe? must be a boolean"
-                      {:probe? (:probe? config)}))))
-  (when (contains? config :probe-interval-ms)
-    (when-not (and (integer? (:probe-interval-ms config))
-                   (pos? (:probe-interval-ms config)))
-      (throw (ex-info "probe-interval-ms must be a positive integer"
-                      {:probe-interval-ms (:probe-interval-ms config)}))))
-  config)
-
 (defn- apply!
   [test fault target-spec dir]
   (let [pods        (:items (k8s/pods test {:namespace (k8s/namespace test)}))
@@ -59,33 +46,50 @@
         ["pod-failure" "pod-kill"])
   :pod-healed)
 
+(defn- fault-runner
+  "Builds a probe runner for a fault config when :probe? is true."
+  [config]
+  (when (:probe? config)
+    (probe/runner (pod-probe/probe)
+                  {:interval-ms (get config
+                                     :probe-interval-ms
+                                     default-probe-interval-ms)})))
+
+(defn- stop-runners!
+  "Stops all fault runners, kill first, then pause."
+  [runners]
+  (doseq [runner ((juxt :kill :pause) runners)]
+    (when runner
+      (probe/stop! runner))))
+
+(defn- apply-fault!
+  "Applies the fault and starts its probe runner, if any, after a successful
+  apply."
+  [runner test fault target-spec dir]
+  (let [{:keys [result target-info]} (apply! test fault target-spec dir)]
+    (when runner
+      (probe/start! runner
+                    test
+                    {:fault-kind  fault
+                     :namespace   (k8s/namespace test)
+                     :targets     (vec (get result fault))
+                     :target-info target-info}))
+    result))
+
 (defn- pod-nemesis
   "Based on the db-nemesis in jepsen.control,
    but with Chaos Mesh operations instead of process control. Each of :kill and
    :pause may own an independent pod-status probe."
   [kill-config pause-config dir]
-  (let [kill-runner (when (:probe? kill-config)
-                      (probe/runner
-                       (pod-probe/probe)
-                       {:interval-ms (get kill-config
-                                          :probe-interval-ms
-                                          default-probe-interval-ms)}))
-        pause-runner (when (:probe? pause-config)
-                       (probe/runner
-                        (pod-probe/probe)
-                        {:interval-ms (get pause-config
-                                           :probe-interval-ms
-                                           default-probe-interval-ms)}))]
+  (let [runners {:kill  (fault-runner kill-config)
+                 :pause (fault-runner pause-config)}]
     (reify
       n/Reflection
       (fs [_] #{:start :kill :pause :resume})
 
       n/Nemesis
       (setup! [this test]
-        (when kill-runner
-          (probe/stop! kill-runner))
-        (when pause-runner
-          (probe/stop! pause-runner))
+        (stop-runners! runners)
         (stop! test)
         this)
 
@@ -93,35 +97,20 @@
         (let [result (case (:f op)
                        :start  (stop! test)
                        :resume (stop! test)
-                       :kill   (let [{:keys [result target-info]}
-                                     (apply! test :kill (:value op) dir)]
-                                 (when kill-runner
-                                   (probe/start!
-                                    kill-runner
-                                    test
-                                    {:fault-kind  :kill
-                                     :namespace   (k8s/namespace test)
-                                     :targets     (vec (:kill result))
-                                     :target-info target-info}))
-                                 result)
-                       :pause  (let [{:keys [result target-info]}
-                                     (apply! test :pause (:value op) dir)]
-                                 (when pause-runner
-                                   (probe/start!
-                                    pause-runner
-                                    test
-                                    {:fault-kind  :pause
-                                     :namespace   (k8s/namespace test)
-                                     :targets     (vec (:pause result))
-                                     :target-info target-info}))
-                                 result))]
+                       :kill   (apply-fault! (:kill runners)
+                                             test
+                                             :kill
+                                             (:value op)
+                                             dir)
+                       :pause  (apply-fault! (:pause runners)
+                                             test
+                                             :pause
+                                             (:value op)
+                                             dir))]
           (assoc op :value result)))
 
       (teardown! [_ test]
-        (when kill-runner
-          (probe/stop! kill-runner))
-        (when pause-runner
-          (probe/stop! pause-runner))
+        (stop-runners! runners)
         (stop! test)))))
 
 (defn pod-package
@@ -138,17 +127,19 @@
 
   Each fault's probe is independent: it starts when its fault is applied and
   samples until teardown, without needing an image or shell in the pods. Each
-  sample lists the pods in the test namespace and reports one entry per target
-  with :name, :uid, :phase, :ready, and :restart-count. When a controller
-  replaces a target pod under a new name, the probe follows the replacement and
-  adds :replaces with the original target name; pre-existing sibling pods are
-  ignored. Targets absent from the listing report :status :missing; a failed
-  listing reports :status :error with :error and :error-class. Samples go to
-  the console and jepsen.log."
+  sample is stateless: it lists the pods in the test namespace and reports the
+  current pods of each tracked controller-owner group captured before the
+  fault, with :name, :uid, :phase, :ready, and :restart-count per pod, plus
+  per-owner previous and current pod-name sets. Comparing the sets identifies
+  the pods the fault removed and the pods that replaced them; pre-existing
+  siblings under the same owner stay visible as context, and a StatefulSet pod
+  recreated under the same name appears in both sets while its entry shows its
+  new UID. A failed listing reports an error per target. Samples go to the
+  console and jepsen.log."
   [opts]
   (let [kill-config (when (contains? (:faults opts) :kill)
-                      (validate-probe-config (or (:kill opts) {})))
+                      (probe/validate-config (or (:kill opts) {})))
         pause-config (when (contains? (:faults opts) :pause)
-                       (validate-probe-config (or (:pause opts) {})))]
+                       (probe/validate-config (or (:pause opts) {})))]
     (-> (jn/db-package opts)
         (assoc :nemesis (pod-nemesis kill-config pause-config (:dir opts))))))
