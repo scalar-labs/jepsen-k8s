@@ -64,10 +64,10 @@
                   :phase "Running"
                   :ready true
                   :restart-count 3}]
-          :owner-pod-names [{:owner              nil
-                             :previous-pod-names #{"pg-0"}
-                             :current-pod-names  #{"pg-0"}
-                             :targets            #{"pg-0"}}]}
+          :owner-groups [{:owner              nil
+                          :previous-pod-names #{"pg-0"}
+                          :current-pod-names  #{"pg-0"}
+                          :targets            #{"pg-0"}}]}
          (sample-tracked pods ["pg-0"]))))
 
 (deftest ready-condition-test
@@ -93,7 +93,7 @@
                                           ["pg-0"])))))))
 
 (deftest empty-target-info-reports-nothing-test
-  (is (= {:pods [] :owner-pod-names []}
+  (is (= {:pods [] :owner-groups []}
          (sample-once (pod-probe/probe) pods {:targets [] :target-info []}))))
 
 (deftest unowned-groups-are-reported-in-deterministic-order-test
@@ -123,7 +123,7 @@
                     :status :error
                     :error "list failed"
                     :error-class "clojure.lang.ExceptionInfo"}]
-            :owner-pod-names []}
+            :owner-groups []}
            (probe/sample! (pod-probe/probe) test-env
                           {:targets     ["pg-0" "pg-1"]
                            :target-info []})))))
@@ -189,22 +189,22 @@
                       :phase "Running"
                       :ready true
                       :restart-count 0}]
-              :owner-pod-names [{:owner              {:kind "ReplicaSet"
-                                                      :name "rs-1"
-                                                      :uid  "rs-uid"}
-                                 :previous-pod-names #{"pg-0" "pg-1"}
-                                 :current-pod-names  #{"pg-1" "pg-2"}
-                                 :targets            #{"pg-0"}}]}
+              :owner-groups [{:owner              {:kind "ReplicaSet"
+                                                   :name "rs-1"
+                                                   :uid  "rs-uid"}
+                              :previous-pod-names #{"pg-0" "pg-1"}
+                              :current-pod-names  #{"pg-1" "pg-2"}
+                              :targets            #{"pg-0"}}]}
              (sample-once p {:items [sibling replacement]} context))))
     (testing "before the replacement appears, only the sibling remains"
       (is (= #{"pg-1"}
              (:current-pod-names
-              (first (:owner-pod-names
+              (first (:owner-groups
                       (sample-once p {:items [sibling]} context)))))))
     (testing "each sample is recomputed from the listing"
       (is (= #{"pg-2"}
              (:current-pod-names
-              (first (:owner-pod-names
+              (first (:owner-groups
                       (sample-once p {:items [replacement]} context)))))))))
 
 (deftest unrelated-controllers-and-pods-are-ignored-test
@@ -218,12 +218,12 @@
                     :phase "Running"
                     :ready true
                     :restart-count 0}]
-            :owner-pod-names [{:owner              {:kind "ReplicaSet"
-                                                    :name "rs-1"
-                                                    :uid  "rs-uid"}
-                               :previous-pod-names #{"pg-0"}
-                               :current-pod-names  #{"pg-0"}
-                               :targets            #{"pg-0"}}]}
+            :owner-groups [{:owner              {:kind "ReplicaSet"
+                                                 :name "rs-1"
+                                                 :uid  "rs-uid"}
+                            :previous-pod-names #{"pg-0"}
+                            :current-pod-names  #{"pg-0"}
+                            :targets            #{"pg-0"}}]}
            (sample-once (pod-probe/probe)
                         {:items [tracked other solo]}
                         context)))))
@@ -248,7 +248,7 @@
                :previous-pod-names #{"b-0"}
                :current-pod-names  #{"b-0"}
                :targets            #{"b-0"}}]
-             (:owner-pod-names
+             (:owner-groups
               (sample-once (pod-probe/probe) {:items [a-1 b-0]} context)))))
     (testing "pods are reported per group in deterministic order"
       (is (= ["a-1" "b-0"]
@@ -269,12 +269,12 @@
                       :phase "Running"
                       :ready true
                       :restart-count 0}]
-              :owner-pod-names [{:owner              {:kind "ReplicaSet"
-                                                      :name "rs-1"
-                                                      :uid  "rs-uid"}
-                                 :previous-pod-names #{"pg-0"}
-                                 :current-pod-names  #{"pg-0"}
-                                 :targets            #{"pg-0"}}]}
+              :owner-groups [{:owner              {:kind "ReplicaSet"
+                                                   :name "rs-1"
+                                                   :uid  "rs-uid"}
+                              :previous-pod-names #{"pg-0"}
+                              :current-pod-names  #{"pg-0"}
+                              :targets            #{"pg-0"}}]}
              (sample-once (pod-probe/probe) {:items [recreated]}
                           context))))))
 
@@ -288,25 +288,25 @@
                       :phase nil
                       :ready false
                       :restart-count 0}]
-              :owner-pod-names [{:owner              nil
-                                 :previous-pod-names #{"pg-0"}
-                                 :current-pod-names  #{"pg-0"}
-                                 :targets            #{"pg-0"}}]}
+              :owner-groups [{:owner              nil
+                              :previous-pod-names #{"pg-0"}
+                              :current-pod-names  #{"pg-0"}
+                              :targets            #{"pg-0"}}]}
              (sample-once (pod-probe/probe)
                           {:items [{:metadata {:name "pg-0"}}]}
                           context))))
     (testing "a gone target is absent from :pods and the current set"
       (is (= {:pods []
-              :owner-pod-names [{:owner              nil
-                                 :previous-pod-names #{"pg-0"}
-                                 :current-pod-names  #{}
-                                 :targets            #{"pg-0"}}]}
+              :owner-groups [{:owner              nil
+                              :previous-pod-names #{"pg-0"}
+                              :current-pod-names  #{}
+                              :targets            #{"pg-0"}}]}
              (sample-once (pod-probe/probe)
                           {:items [{:metadata {:name "other"}}]}
                           context))))))
 
 (deftest without-target-info-nothing-is-tracked-test
-  (is (= {:pods [] :owner-pod-names []}
+  (is (= {:pods [] :owner-groups []}
          (sample-once (pod-probe/probe) pods {:targets ["pg-0"]}))))
 
 (deftest no-replaces-key-test
@@ -319,4 +319,4 @@
                                                 [original] ["pg-0"])})]
     (testing "pod and group entries carry no :replaces"
       (is (not-any? :replaces (:pods sample)))
-      (is (not-any? :replaces (:owner-pod-names sample))))))
+      (is (not-any? :replaces (:owner-groups sample))))))

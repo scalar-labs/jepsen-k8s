@@ -128,12 +128,12 @@
                       target-info)]
     {:pods            (mapv pod-entry
                             (mapcat second tracked))
-     :owner-pod-names (mapv (fn [[group current]]
-                              {:owner              (:owner group)
-                               :previous-pod-names (:previous-pod-names group)
-                               :current-pod-names  (set (map pod-name current))
-                               :targets            (:targets group)})
-                            tracked)}))
+     :owner-groups (mapv (fn [[group current]]
+                           {:owner              (:owner group)
+                            :previous-pod-names (:previous-pod-names group)
+                            :current-pod-names  (set (map pod-name current))
+                            :targets            (:targets group)})
+                         tracked)}))
 
 (defn- error-entry
   [target e]
@@ -151,7 +151,7 @@
                             target-info)
         (catch Exception e
           {:pods            (mapv #(error-entry % e) targets)
-           :owner-pod-names []})))))
+           :owner-groups []})))))
 
 (defn probe
   "Returns a new pod probe."
